@@ -134,8 +134,8 @@ def decode_pdf_string(raw):
 def extract_uris(doc):
     """Every external target the document can ask a viewer to fetch."""
     uris = set()
-    for obj in doc.objects.values():
-        d = obj.dict_bytes
+    for obj in doc.all_versions():
+        d = obj.value_bytes
         if b"/URI" not in d and b"/F" not in d:
             continue
         for m in re.finditer(rb"/(URI|F|UF)[\x00\t\n\x0c\r ]*(\(|<)", d):
@@ -167,9 +167,20 @@ def scan(path, run_text_check=True):
         if sample:
             f.sample.append(sample)
 
-    # ---- name-token risks across every object, ObjStm contents included --
-    for num, obj in doc.objects.items():
-        d = obj.dict_bytes
+    # ---- anything the parser could not read ------------------------------
+    if doc.fatal:
+        raise pdfcore.PdfError("; ".join(doc.problems) or "no document structure")
+    for p in doc.problems:
+        add(CRITICAL, "parse-error",
+            "Part of the file could not be parsed, so it was not inspected; "
+            "a viewer may still find content there", sample=p)
+
+    # ---- name-token risks across every object, ObjStm contents included,
+    # superseded definitions included, arrays and other non-dictionary
+    # values included ------------------------------------------------------
+    for obj in doc.all_versions():
+        num = obj.num
+        d = obj.value_bytes
         if not d:
             continue
         for m in _NAME_TOKEN.finditer(d):
@@ -418,6 +429,15 @@ def surgical_clean(src, dst, strip_annots=True, scrub_metadata=True):
         raise SystemExit(
             "refusing to clean an encrypted PDF: decrypt it first "
             "(pdftk in.pdf input_pw PASS output dec.pdf)"
+        )
+    if doc.problems:
+        # Surgical mode copies objects it has inspected; an object it could
+        # not parse would go through unexamined. Ghostscript re-renders the
+        # page instead, so it does not depend on this parser.
+        raise SystemExit(
+            "refusing a surgical clean: part of the file could not be parsed "
+            "(%s). Use --mode raster (or --mode rebuild), which re-renders the "
+            "pages instead of copying objects." % "; ".join(doc.problems[:3])
         )
 
     poison = {n for n, o in doc.objects.items() if is_poison(o, strip_annots)}

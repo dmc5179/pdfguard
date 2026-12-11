@@ -81,6 +81,77 @@ def hexstring_end(buf, i):
 
 _REF_RE = re.compile(rb"\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+R(?![a-zA-Z0-9])")
 
+# Bytes that may appear unescaped in a canonical name: printable ASCII minus
+# delimiters and the '#' escape character itself.
+_NAME_REGULAR = frozenset(c for c in range(0x21, 0x7F) if c not in DELIM and c != 0x23)
+_HEX = frozenset(b"0123456789abcdefABCDEF")
+
+
+def canonical_name(raw):
+    """Canonical spelling of a name body (without the leading '/').
+
+    PDF lets any byte of a name be written as #xx, so /J#61vaScript is the
+    same name as /JavaScript. Viewers decode the escapes; a scanner that
+    compares raw bytes does not, which makes escaping a trivial way to slip a
+    risky key past it. Decode every escape, then re-escape only the bytes that
+    cannot appear literally.
+    """
+    out = bytearray()
+    i, n = 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c == 0x23 and i + 2 < n and raw[i + 1] in _HEX and raw[i + 2] in _HEX:
+            c = int(raw[i + 1 : i + 3], 16)
+            i += 3
+        else:
+            i += 1
+        if c in _NAME_REGULAR:
+            out.append(c)
+        else:
+            out += b"#%02X" % c
+    return bytes(out)
+
+
+def canonical_names(buf):
+    """Rewrite every name token in buf to its canonical spelling.
+
+    Literal strings, hex strings and comments are copied unchanged. Only use
+    this on dictionary / value syntax, never on stream data.
+    """
+    if b"#" not in buf:
+        return buf
+    out = bytearray()
+    i, n, last = 0, len(buf), 0
+    while i < n:
+        c = buf[i]
+        if c == 0x28:  # '('
+            try:
+                i = string_end(buf, i)
+            except PdfError:
+                break
+        elif c == 0x3C:  # '<'
+            if buf[i + 1 : i + 2] == b"<":
+                i += 2
+                continue
+            try:
+                i = hexstring_end(buf, i)
+            except PdfError:
+                break
+        elif c == 0x25:  # '%' comment
+            while i < n and buf[i] not in b"\r\n":
+                i += 1
+        elif c == 0x2F:  # '/'
+            j = name_end(buf, i)
+            raw = buf[i + 1 : j]
+            if b"#" in raw:
+                out += buf[last:i] + b"/" + canonical_name(raw)
+                last = j
+            i = j
+        else:
+            i += 1
+    out += buf[last:]
+    return bytes(out)
+
 
 def value_end(buf, i):
     """End offset of the object value that starts at i."""
@@ -211,6 +282,15 @@ def _int_key(dict_bytes, key, default=None):
     return int(m.group(1)) if m else default
 
 
+# Filter names, full and abbreviated, to the short form used below.
+_FILTER_ALIAS = {
+    b"FlateDecode": b"Flate", b"Fl": b"Flate",
+    b"ASCIIHexDecode": b"ASCIIHex", b"AHx": b"ASCIIHex",
+    b"ASCII85Decode": b"ASCII85", b"A85": b"ASCII85",
+    b"LZWDecode": b"LZW",
+}
+
+
 def decode_stream(dict_bytes, raw):
     """Best-effort decode of a stream. Returns bytes, or None if not decodable.
 
@@ -219,10 +299,14 @@ def decode_stream(dict_bytes, raw):
     """
     if b"/Filter" not in dict_bytes:
         return raw
-    filters = re.findall(rb"/([A-Za-z0-9]+)Decode", dict_bytes)
+    fm = re.search(rb"/Filter[\x00\t\n\x0c\r ]*(\[[^\]]*\]|/[A-Za-z0-9]+)", dict_bytes)
+    if not fm:
+        return None
+    filters = [_FILTER_ALIAS.get(f, f)
+               for f in re.findall(rb"/([A-Za-z0-9]+)", fm.group(1))]
     data = raw
     for f in filters:
-        if f in (b"Flate", b"Fl"):
+        if f == b"Flate":
             try:
                 data = zlib.decompress(data)
             except zlib.error:
@@ -275,27 +359,29 @@ class Obj:
     bytes of the value for an object unpacked from an /ObjStm.
     """
 
-    __slots__ = ("num", "gen", "body", "dict_s", "dict_e", "stream", "from_objstm")
+    __slots__ = ("num", "gen", "body", "dict_s", "dict_e", "stream", "from_objstm",
+                 "problem")
 
     def __init__(self, num, gen, body, from_objstm=False):
         self.num = num
         self.gen = gen
         self.body = body
         self.from_objstm = from_objstm
-        self.dict_s = None
-        self.dict_e = None
-        self.stream = None
+        self.problem = None     # why the object could not be fully parsed
         self._locate()
+        self._canonicalize()
 
     def _locate(self):
+        self.dict_s = self.dict_e = self.stream = None
         b = self.body
         i = skip_ws(b, 0)
         if b[i : i + 2] == b"<<":
             try:
                 self.dict_s = i
                 self.dict_e = dict_end(b, i)
-            except PdfError:
+            except PdfError as e:
                 self.dict_s = self.dict_e = None
+                self.problem = "dictionary could not be parsed (%s)" % e
                 return
             j = skip_ws(b, self.dict_e)
             if b[j : j + 6] == b"stream":
@@ -305,14 +391,51 @@ class Obj:
                 elif b[j : j + 1] in (b"\n", b"\r"):
                     j += 1
                 end = b.rfind(b"endstream")
-                if end > j:
+                if end >= j:
                     self.stream = (j, end)
+                else:
+                    self.problem = "stream has no endstream"
+        else:
+            try:
+                value_end(b, i)
+            except PdfError as e:
+                self.problem = "value could not be parsed (%s)" % e
+
+    def _canonicalize(self):
+        """Spell every name in the object's syntax canonically (see
+        canonical_name), so that every later check sees /JavaScript however
+        the file wrote it. Stream data is never touched."""
+        b = self.body
+        if self.dict_s is not None:
+            head = canonical_names(b[: self.dict_e])
+            if head != b[: self.dict_e]:
+                self.body = head + b[self.dict_e :]
+                self._locate()
+        elif self.stream is None:
+            cut = b.find(b"stream") if self.problem else -1
+            if cut < 0:
+                self.body = canonical_names(b)
+            else:
+                self.body = canonical_names(b[:cut]) + b[cut:]
 
     @property
     def dict_bytes(self):
         if self.dict_s is None:
             return b""
         return self.body[self.dict_s : self.dict_e]
+
+    @property
+    def value_bytes(self):
+        """The object's syntax with any stream data left out: the dictionary
+        for a dictionary object, the whole value for an array, string, etc.,
+        and for an object that would not parse, everything before a 'stream'
+        keyword -- so a scanner never skips an object just because it is not
+        a well-formed dictionary."""
+        if self.dict_s is not None:
+            return self.dict_bytes
+        b = self.body
+        cut = b.find(b"stream")
+        return b if cut < 0 else b[:cut]
 
     @property
     def stream_bytes(self):
@@ -332,6 +455,12 @@ class Obj:
 
 
 _OBJ_RE = re.compile(rb"(?<![0-9])(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+obj\b")
+_XREF_KW = re.compile(rb"(?<![A-Za-z])xref[\x00\t\n\x0c\r ]+")
+_XREF_SUB = re.compile(rb"(\d+)[ \t]+(\d+)[\x00\t\n\x0c\r ]+")
+_XREF_ENTRY = re.compile(rb"(\d{10})[ ](\d{5})[ ]([nf])")
+_XREF_PTR = re.compile(
+    rb"(?:startxref|/Prev|/XRefStm)[\x00\t\n\x0c\r ]*(\d+)"
+    rb"(?![\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+R)(?![0-9])")
 
 
 class Document:
@@ -342,23 +471,56 @@ class Document:
         self.trailer_root = None
         self.trailer_info = None
         self.encrypted = False
+        # Everything this parser could not make sense of. Each entry is a
+        # place where a viewer may find content that no check here has seen,
+        # so callers must not treat the document as inspected if any exist.
+        self.problems = []
+        self.shadowed = []       # superseded definitions, still scanned
         self.header = data[:9] if data[:5] == b"%PDF-" else b"%PDF-1.7"
         self._parse_top_level()
         self._read_trailers()
         self._expand_objstms()
+        self._check_xref()
+        self._check_structure()
 
     # -- parsing ----------------------------------------------------------
 
     def _parse_top_level(self):
         data = self.data
+        stream_span = (0, 0)    # data range of the last stream parsed
+        self._stream_spans = []  # data ranges of every top-level stream
+        self._skipped = {}       # offset -> num of unparsable matches in streams
         for m in _OBJ_RE.finditer(data):
             num, gen = int(m.group(1)), int(m.group(2))
             start = m.end()
+            # "N G obj" inside another object's stream data is usually a
+            # coincidence of binary bytes. Still parse it (a viewer following
+            # a crafted xref offset could land there). A failure there is
+            # remembered, not reported: _check_xref reports it if the xref
+            # points at it, or if the xref is unusable and a viewer would
+            # rebuild it by scanning the raw bytes.
+            inside_stream = stream_span[0] <= m.start() < stream_span[1]
             end = self._object_end(start)
             if end is None:
+                if inside_stream:
+                    self._skipped[m.start()] = num
+                else:
+                    self.problems.append(
+                        "object %d at offset %d has no end (truncated file?)"
+                        % (num, m.start()))
                 continue
-            # Later definitions (incremental updates) override earlier ones.
-            self.objects[num] = Obj(num, gen, data[start:end])
+            obj = Obj(num, gen, data[start:end])
+            if obj.problem and inside_stream:
+                self._skipped[m.start()] = num
+                continue
+            if obj.stream and not inside_stream:
+                stream_span = (start + obj.stream[0], start + obj.stream[1])
+                self._stream_spans.append(stream_span)
+            # Later definitions (incremental updates) override earlier ones;
+            # the earlier ones are kept for scanning.
+            if num in self.objects:
+                self.shadowed.append(self.objects[num])
+            self.objects[num] = obj
 
     def _object_end(self, start):
         """Find the end of an object body beginning just after 'obj'."""
@@ -390,9 +552,11 @@ class Document:
                 continue
             try:
                 d = data[i : dict_end(data, i)]
-            except PdfError:
+            except PdfError as e:
+                self.problems.append(
+                    "trailer at offset %d could not be parsed (%s)" % (m.start(), e))
                 continue
-            self._absorb_trailer(d)
+            self._absorb_trailer(canonical_names(d))
         # Cross-reference streams carry the same keys in their dictionary.
         for obj in self.objects.values():
             if obj.type_name() == "XRef":
@@ -421,19 +585,173 @@ class Document:
             self.objstm_nums.add(num)
             data = obj.decoded_stream()
             if data is None:
+                self.problems.append(
+                    "object stream %d could not be decoded, so the objects "
+                    "inside it were not inspected" % num)
                 continue
             n = _int_key(obj.dict_bytes, b"N", 0)
             first = _int_key(obj.dict_bytes, b"First", 0)
             header = data[:first]
             nums = [int(x) for x in re.findall(rb"\d+", header)]
             pairs = list(zip(nums[0::2], nums[1::2]))[:n]
+            if len(pairs) < n or first > len(data):
+                self.problems.append(
+                    "object stream %d declares %d objects but its index lists %d"
+                    % (num, n, len(pairs)))
             for idx, (onum, off) in enumerate(pairs):
                 s = first + off
                 e = first + pairs[idx + 1][1] if idx + 1 < len(pairs) else len(data)
-                if onum in self.objects and not self.objects[onum].from_objstm:
-                    # A top-level definition of the same number wins.
+                if s > len(data) or e < s:
+                    self.problems.append(
+                        "object %d in object stream %d has an impossible offset"
+                        % (onum, num))
                     continue
-                self.objects[onum] = Obj(onum, 0, data[s:e].strip(), from_objstm=True)
+                o = Obj(onum, 0, data[s:e].strip(), from_objstm=True)
+                if onum in self.objects and not self.objects[onum].from_objstm:
+                    # A top-level definition of the same number is the one
+                    # kept, but which one a viewer uses depends on the xref,
+                    # so the other is still scanned.
+                    self.shadowed.append(o)
+                    continue
+                if onum in self.objects:
+                    self.shadowed.append(self.objects[onum])
+                self.objects[onum] = o
+
+    def _check_structure(self):
+        for obj in list(self.objects.values()) + self.shadowed:
+            if obj.problem:
+                self.problems.append("object %d: %s" % (obj.num, obj.problem))
+        if b"%%EOF" not in self.data:
+            self.problems.append("no %%EOF marker: the file is truncated")
+        if not self.objects:
+            self.problems.append("no PDF objects found")
+        elif self.trailer_root is None or self.trailer_root not in self.objects:
+            self.problems.append("no document catalog found")
+
+    # -- cross-reference check ---------------------------------------------
+    #
+    # Objects are found here by scanning the raw bytes for "N G obj", but a
+    # viewer fetches them by the byte offsets in the cross-reference table.
+    # The two agree on any honest file. They disagree when the xref aims at
+    # bytes this parser did not treat as an object -- for example a copy of
+    # the catalog tucked inside an image's stream data -- and that is exactly
+    # where content can hide from every check here.
+
+    def _xref_entries(self):
+        """[(num, offset)] for every in-use, uncompressed xref entry, from
+        classic tables and cross-reference streams. None if the file has no
+        cross-reference data at all."""
+        data = self.data
+        entries = []
+        found = False
+        for m in _XREF_KW.finditer(data):
+            i = m.end()
+            while True:
+                i = skip_ws(data, i)     # viewers also skip comments here
+                hm = _XREF_SUB.match(data, i)
+                if not hm:
+                    break
+                found = True
+                first, count = int(hm.group(1)), int(hm.group(2))
+                i = hm.end()
+                for k in range(count):
+                    em = _XREF_ENTRY.match(data, i)
+                    if not em:
+                        break
+                    if em.group(3) == b"n":
+                        entries.append((first + k, int(em.group(1))))
+                    i = skip_ws(data, em.end())
+        for obj in self.all_versions():
+            if obj.type_name() != "XRef" or obj.from_objstm:
+                continue
+            found = True
+            rows = obj.decoded_stream()
+            d = obj.dict_bytes
+            wm = re.search(rb"/W[\x00\t\n\x0c\r ]*\[([^\]]*)\]", d)
+            if rows is None or not wm:
+                self.problems.append(
+                    "cross-reference stream %d could not be decoded" % obj.num)
+                continue
+            w = [int(x) for x in re.findall(rb"\d+", wm.group(1))]
+            if len(w) != 3 or sum(w) == 0:
+                self.problems.append(
+                    "cross-reference stream %d has a malformed /W" % obj.num)
+                continue
+            im = re.search(rb"/Index[\x00\t\n\x0c\r ]*\[([^\]]*)\]", d)
+            if im:
+                idx = [int(x) for x in re.findall(rb"\d+", im.group(1))]
+            else:
+                idx = [0, _int_key(d, b"Size", 0)]
+            nums = []
+            for a, c in zip(idx[0::2], idx[1::2]):
+                nums.extend(range(a, a + c))
+            row = sum(w)
+            for r, num in enumerate(nums):
+                rec = rows[r * row : (r + 1) * row]
+                if len(rec) < row:
+                    break
+                f = [int.from_bytes(rec[sum(w[:j]) : sum(w[: j + 1])], "big")
+                     for j in range(3)]
+                typ = f[0] if w[0] else 1
+                if typ == 1:
+                    entries.append((num, f[1]))
+        return entries if found else None
+
+    def _check_xref(self):
+        import bisect
+
+        spans = self._stream_spans
+        starts = [s for s, _ in spans]
+
+        def in_stream(off):
+            k = bisect.bisect_right(starts, off) - 1
+            return k >= 0 and spans[k][0] <= off < spans[k][1]
+
+        entries = self._xref_entries()
+        usable = bool(entries)
+        # The pointers a viewer follows to find the cross-reference data:
+        # startxref (every one: each incremental update adds its own), and
+        # /Prev and /XRefStm in trailers and xref streams. They must land on
+        # an xref table or an xref stream object, and never in stream data.
+        for m in _XREF_PTR.finditer(self.data):
+            off = int(m.group(1))
+            if in_stream(off):
+                self.problems.append(
+                    "a cross-reference pointer (%s) aims at offset %d, inside "
+                    "another object's stream data"
+                    % (m.group(0).split()[0].decode("latin-1"), off))
+            elif not (_XREF_KW.match(self.data, off)
+                      or _OBJ_RE.match(self.data, off)):
+                usable = False
+        for num, off in entries or ():
+            m = _OBJ_RE.match(self.data, off)
+            if not m or int(m.group(1)) != num:
+                # A stale offset: a viewer notices and rebuilds the table.
+                usable = False
+            elif in_stream(off):
+                # A real "N G obj" for this very number, hidden in stream data
+                # and aimed at on purpose.
+                self.problems.append(
+                    "the cross-reference table places object %d at offset %d, "
+                    "inside another object's stream data" % (num, off))
+        if not usable and self._skipped:
+            # A viewer facing a missing or broken xref rebuilds it by
+            # scanning for "N G obj", and may pick up what was skipped here.
+            for off, num in sorted(self._skipped.items())[:5]:
+                self.problems.append(
+                    "object %d at offset %d sits inside stream data and could "
+                    "not be parsed, and the cross-reference table is missing "
+                    "or broken, so a viewer may use it" % (num, off))
+
+    @property
+    def fatal(self):
+        """True if there is no document here to speak of."""
+        return not self.objects or self.trailer_root not in self.objects
+
+    def all_versions(self):
+        """Every object definition in the file, including ones superseded by
+        a later definition of the same number."""
+        return list(self.objects.values()) + self.shadowed
 
     # -- reference graph --------------------------------------------------
 
@@ -527,6 +845,12 @@ def strip_keys(buf, s, e, keys, removed, drop_pred=None):
             return buf[s:e]
         out = bytearray(b"[")
         for vs, ve in items:
+            # An array element has no key, but can still be a risky inline
+            # action (an action's /Next may be an array of actions) or a
+            # reference to an object that is being removed.
+            if drop_pred and drop_pred(b"", buf[vs:ve]):
+                removed.append("[array element]")
+                continue
             out += b" " + strip_keys(buf, vs, ve, keys, removed, drop_pred)
         out += b" ]"
         return bytes(out) + buf[end:e]
@@ -596,7 +920,11 @@ def sanitize_object(obj, keys, drop_pred=None):
     """Return (new_body, removed_key_names) for an object."""
     removed = []
     if obj.dict_s is None:
-        return obj.body, removed
+        if obj.problem:
+            return obj.body, removed    # callers refuse such documents
+        # An array (or other non-dictionary) object can hold dictionaries.
+        body = strip_keys(obj.body, 0, len(obj.body), keys, removed, drop_pred)
+        return (body if removed else obj.body), removed
     new_dict = strip_keys(obj.body, obj.dict_s, obj.dict_e, keys, removed, drop_pred)
     if not removed:
         return obj.body, removed
