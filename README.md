@@ -150,11 +150,16 @@ HIGH findings left in the output. Both are suitable for scripts and CI.
   `tests/test_evasion.py`: hex-escaped names, payloads in array objects, superseded object versions,
   objects hidden in stream data and reached through the cross-reference data. A limited review is
   not proof that no bypass is left.
-- **docxguard has had no adversarial review, and has a known bypass.** It parses XML with regular
-  expressions that assume the conventional `w:` namespace prefix. A document that binds the same
-  namespace to another prefix (`q:instrText` instead of `w:instrText`) hides its field codes from
-  `scan`, and a `DDEAUTO` field survives `clean`. Until this is fixed, don't rely on docxguard's
-  verdict for files from untrusted sources.
+- **docxguard normalizes every XML part before checking it.** Each part is parsed and re-serialized
+  in one canonical spelling, so namespace prefixes, default namespaces, Strict OOXML, quoting and
+  character references can't hide anything. What counts as XML is decided by the package's content
+  types, as Word does. Field instructions are joined across runs, and fields not on a known-benign
+  list are neutralized. Duplicate zip entries, malformed XML, DTDs and unreadable entries are
+  `parse-error`s, and `clean` refuses such files. docxguard has had one adversarial review round;
+  its findings are fixed and covered by `tests/test_docx_evasion.py`.
+- **Cleaned Office files have been checked with LibreOffice, not Microsoft Word.** Every XML part is
+  rewritten. The output opens in LibreOffice with identical text, and the namespace declarations
+  Word needs for `mc:Ignorable` are kept, but open one cleaned file in Word before relying on it.
 
 ## Tests
 
@@ -162,7 +167,7 @@ HIGH findings left in the output. Both are suitable for scripts and CI.
 python3 -m unittest discover -s tests -t .
 ```
 
-The suite (71 tests, about 7 seconds) generates malicious fixtures with `make_test_pdfs.py` and
+The suite (92 tests, about 10 seconds) generates malicious fixtures with `make_test_pdfs.py` and
 `make_test_docx.py` in a temporary directory. It covers error handling, CLI flags, scan → clean →
 rescan pipelines, rebuild and surgical rendering fidelity, and the evasion regressions. A few tests
 use real sample documents if they are present in the parent directory; they are skipped otherwise,

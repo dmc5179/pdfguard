@@ -29,7 +29,7 @@ for payload strings.
 |---|---|
 | `pdfcore.py` | Minimal PDF parser and rewriter: tokenizer, `Obj`, `Document`, `strip_keys`, `compact`, `write_pdf` |
 | `pdfguard.py` | PDF CLI: risk tables (`NAME_RISKS`, `UNCONDITIONAL_KEYS`, `RISKY_ACTION_SUBTYPES`, ...), `scan`, `surgical_clean`, Ghostscript modes, `main` |
-| `docxguard.py` | OOXML CLI: relationship, field and settings risk tables, `scan`, `clean`, `main` |
+| `docxguard.py` | OOXML CLI: risk tables, canonical XML layer (`canonical_xml`, `Package`, `complex_fields`), `scan`, `clean`, `main` |
 | `make_test_pdfs.py`, `make_test_docx.py` | Generate malicious fixtures (`evil_flat.pdf`, `evil_objstm.pdf`, `evil.docx`) |
 | `tests/` | `unittest` suite; `helpers.py` runs the tools as subprocesses and caches fixtures |
 
@@ -68,6 +68,24 @@ Read these before changing `pdfcore.py`. Each one closed a real bypass that has 
 
    A merely stale offset is not a problem by itself.
 
+## docxguard invariants (security-relevant)
+
+1. **Checks only ever see canonical XML.** `Package` parses every XML part with ElementTree and
+   re-serializes it (`canonical_xml`): fixed prefixes for the namespaces in `CANONICAL_NS`, default
+   namespace for package parts, double-quoted attributes, decoded character references, no comments
+   or DTDs. Regexes may rely on that. Never run a check on raw part bytes.
+2. **Which parts are XML is decided by `[Content_Types].xml` first**, then by name, then by the
+   XML 1.0 appendix F byte patterns (`looks_like_xml`). A part that should be XML and doesn't parse
+   is a problem, never skipped. `clean` writes only canonical XML, and refuses if `pkg.problems`.
+3. **Fields are allowlisted.** `complex_fields` joins instruction text across runs (nested fields
+   included). Fields outside `SAFE_FIELDS` that aren't in `FIELD_RISK` count as HIGH and get
+   neutralized.
+4. **Relationships:** a `TargetMode` other than exactly `Internal` is external. Ids are per `.rels`
+   part. Targets resolve through `Package.resolve` (absolute, percent-encoded, case-insensitive).
+   Code is found by relationship type (`INTERNAL_REL_RISK`), not only by part name.
+5. **Attribute values that are URLs or UNC paths** (`attribute_urls`) are findings and are blanked
+   by `clean`; VML fetches these without any relationship.
+
 When adding a risk, update `NAME_RISKS` (detection) and the cleaner's key or subtype sets in
 `pdfguard.py` together, add a fixture case or an evasion test, and confirm with poppler that the
 cleaned output no longer exposes it.
@@ -88,12 +106,10 @@ cleaned output no longer exposes it.
 - pdfguard has had two adversarial review rounds by a small model, around 12 probes in total; every
   bypass found is fixed and tested. Not yet probed: action types missing from the risk lists
   (`/GoTo3DView`, `/Named`, `/Hide`, `/Trans`), and xref streams stored inside object streams.
-- **docxguard has a confirmed bypass and no adversarial review.** Its XML handling is regex-based
-  and assumes the `w:` prefix (for example `<w:instrText` in `scan` and `neutralize_fields`).
-  Rebinding the WordprocessingML namespace to another prefix (`xmlns:q=`, `<q:instrText>`) removes
-  every field finding from `scan`, and `DDEAUTO` survives `clean` (verified 2026-12-11 with
-  `make_test_docx.py` output). Fix it by resolving namespace prefixes, for example by parsing with
-  `xml.etree.ElementTree` or normalizing prefixes before matching. Relationship and settings parsing
-  have the same shape. This is the highest-priority open item.
+- docxguard has had one adversarial review round (7 probes); its findings are fixed and tested in
+  `tests/test_docx_evasion.py`. Not yet probed: xlsx/pptx-specific constructs (`xl/externalLinks`,
+  `ppaction://` click actions, OLE in slides), `customXml` data binding, and `w:frameset` in web
+  settings.
+- Cleaned Office output has been verified with LibreOffice only; nobody has opened one in Word yet.
 - `--mode rebuild` changes page 4 of the real RFI sample by 4.2% of pixels at 50 dpi, against at most
   0.2% on the other pages. Not yet investigated; surgical mode is unaffected.
